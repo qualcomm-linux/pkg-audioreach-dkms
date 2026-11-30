@@ -12,7 +12,6 @@
 #include <linux/jiffies.h>
 #include <linux/soc/qcom/apr.h>
 #include <dt-bindings/soc/qcom,gpr.h>
-#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include "q6apm_audio.h"
 #include "q6prm_audioreach.h"
 #include "ar_kcompat.h"
@@ -32,10 +31,16 @@ struct q6prm {
 #define PARAM_ID_RSC_HW_CORE		0x08001032
 #define PARAM_ID_RSC_LPASS_CORE		0x0800102B
 #define PARAM_ID_RSC_AUDIO_HW_CLK	0x0800102C
+#define PARAM_ID_RSC_CPU_LPR		0x08001A6E
+
+#define LPR_CPU_SS_SLEEP_DISABLE	0x1
 
 struct prm_cmd_request_hw_core {
 	struct apm_module_param_data param_data;
-	uint32_t hw_clk_id;
+	union {
+		uint32_t hw_clk_id;
+		uint32_t lpr_state;
+	};
 } __packed;
 
 struct prm_cmd_request_rsc {
@@ -105,8 +110,10 @@ static int q6prm_audioreach_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt
 					NULL, &prm->wait, pkt, rsp_opcode);
 }
 
-static void *__q6prm_audioreach_alloc_pkt(int payload_size, uint32_t opcode, uint32_t token,
-				    uint32_t src_port, uint32_t dest_port, bool has_cmd_hdr)
+static void *__q6prm_audioreach_alloc_pkt(gpr_device_t *gdev, int payload_size,
+				    uint32_t opcode, uint32_t token,
+				    uint32_t src_port, uint32_t dest_port,
+				    bool has_cmd_hdr)
 {
 	struct gpr_pkt *pkt;
 	void *p;
@@ -126,7 +133,7 @@ static void *__q6prm_audioreach_alloc_pkt(int payload_size, uint32_t opcode, uin
 	pkt->hdr.dest_port = dest_port;
 	pkt->hdr.src_port = src_port;
 
-	pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
 	pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
 	pkt->hdr.token = token;
 	pkt->hdr.opcode = opcode;
@@ -142,10 +149,12 @@ static void *__q6prm_audioreach_alloc_pkt(int payload_size, uint32_t opcode, uin
 	return pkt;
 }
 
-static void *q6prm_audioreach_alloc_cmd_pkt(int payload_size, uint32_t opcode, uint32_t token,
+static void *q6prm_audioreach_alloc_cmd_pkt(gpr_device_t *gdev, int payload_size,
+			       uint32_t opcode, uint32_t token,
 			       uint32_t src_port, uint32_t dest_port)
 {
-	return __q6prm_audioreach_alloc_pkt(payload_size, opcode, token, src_port, dest_port, true);
+	return __q6prm_audioreach_alloc_pkt(gdev, payload_size, opcode, token,
+					       src_port, dest_port, true);
 }
 
 static int q6prm_audioreach_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool enable)
@@ -155,6 +164,7 @@ static int q6prm_audioreach_set_hw_core_req(struct device *dev, uint32_t hw_bloc
 	struct prm_cmd_request_hw_core *req;
 	gpr_device_t *gdev = prm->gdev;
 	uint32_t opcode, rsp_opcode;
+	bool lpr_req = (hw_block_id == Q6PRM_HW_LPR_VOTE);
 	struct gpr_pkt *pkt;
 	int rc;
 
@@ -166,7 +176,8 @@ static int q6prm_audioreach_set_hw_core_req(struct device *dev, uint32_t hw_bloc
 		rsp_opcode = PRM_CMD_RSP_RELEASE_HW_RSC;
 	}
 
-	pkt = q6prm_audioreach_alloc_cmd_pkt(sizeof(*req), opcode, 0, gdev->svc.id, GPR_PRM_MODULE_IID);
+	pkt = q6prm_audioreach_alloc_cmd_pkt(gdev, sizeof(*req), opcode, 0,
+					       gdev->svc.id, GPR_PRM_MODULE_IID);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -176,10 +187,13 @@ static int q6prm_audioreach_set_hw_core_req(struct device *dev, uint32_t hw_bloc
 
 	param_data->module_instance_id = GPR_PRM_MODULE_IID;
 	param_data->error_code = 0;
-	param_data->param_id = PARAM_ID_RSC_HW_CORE;
+	param_data->param_id = lpr_req ? PARAM_ID_RSC_CPU_LPR : PARAM_ID_RSC_HW_CORE;
 	param_data->param_size = sizeof(*req) - APM_MODULE_PARAM_DATA_SIZE;
 
-	req->hw_clk_id = hw_block_id;
+	if (lpr_req)
+		req->lpr_state = LPR_CPU_SS_SLEEP_DISABLE;
+	else
+		req->hw_clk_id = hw_block_id;
 
 	rc = q6prm_audioreach_send_cmd_sync(prm, pkt, rsp_opcode);
 
@@ -214,8 +228,9 @@ static int q6prm_audioreach_request_lpass_clock(struct device *dev, int clk_id, 
 	struct gpr_pkt *pkt;
 	int rc;
 
-	pkt = q6prm_audioreach_alloc_cmd_pkt(sizeof(*req), PRM_CMD_REQUEST_HW_RSC, 0, gdev->svc.id,
-				       GPR_PRM_MODULE_IID);
+	pkt = q6prm_audioreach_alloc_cmd_pkt(gdev, sizeof(*req),
+					       PRM_CMD_REQUEST_HW_RSC, 0,
+					       gdev->svc.id, GPR_PRM_MODULE_IID);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -251,8 +266,9 @@ static int q6prm_audioreach_release_lpass_clock(struct device *dev, int clk_id, 
 	struct gpr_pkt *pkt;
 	int rc;
 
-	pkt = q6prm_audioreach_alloc_cmd_pkt(sizeof(*rel), PRM_CMD_RELEASE_HW_RSC, 0, gdev->svc.id,
-				       GPR_PRM_MODULE_IID);
+	pkt = q6prm_audioreach_alloc_cmd_pkt(gdev, sizeof(*rel),
+					       PRM_CMD_RELEASE_HW_RSC, 0,
+					       gdev->svc.id, GPR_PRM_MODULE_IID);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -330,10 +346,8 @@ static int prm_audioreach_probe(gpr_device_t *gdev)
 	init_waitqueue_head(&cc->wait);
 	dev_set_drvdata(dev, cc);
 
-	if (!q6apm_audio_is_adsp_ready()) {
-		pr_err("DEBUG:%s:%d: failed\n",__func__,__LINE__);
+	if (!q6apm_audio_is_adsp_ready())
 		return -EPROBE_DEFER;
-	}
 
 	return devm_of_platform_populate(dev);
 }

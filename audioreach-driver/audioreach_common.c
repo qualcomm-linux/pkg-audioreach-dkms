@@ -2,9 +2,10 @@
 // Copyright (c) 2022, Linaro Limited
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 
-#include <dt-bindings/sound/qcom,q6afe.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
@@ -13,12 +14,16 @@
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
 #include <sound/simple_card_utils.h>
+#include "q6apm_audio.h"
 #include "q6prm_audioreach.h"
 
-#define AFE_PORT_MAX   137
+#define AFE_PORT_MAX	(AIF_TDM_TX_12 + 1)
 #define NAME_SIZE	32
-
+#define LRCLK_SYSCLK 1
 #define I2S_MCLKFS 256
+
+#define ADAU1977_SYSCLK 0
+#define ADAU1977_SYSCLK_SRC_LRCLK 1
 
 #define I2S_MCLK_RATE(rate) \
 	((rate) * (I2S_MCLKFS))
@@ -33,11 +38,16 @@ struct snd_soc_common {
 	int num_dapm_routes;
 	const struct snd_kcontrol_new *controls;
 	int num_controls;
+	int (*snd_hw_params)(struct snd_pcm_substream *substream,
+			     struct snd_pcm_hw_params *params);
+	int (*snd_init)(struct snd_soc_pcm_runtime *rtd);
 	unsigned int codec_dai_fmt;
 	int num_wsa_spkr;
 	bool codec_sysclk_set;
 	bool mi2s_mclk_enable;
 	bool mi2s_bclk_enable;
+	bool qaif_interface;
+	bool qaif_va_link;
 	bool wcd_jack;
 };
 
@@ -165,6 +175,25 @@ static const struct snd_soc_dapm_route qcs6490_dapm_routes[] = {
 	{ "SpkrRight Speaker", NULL, "SpkrRight SPKR" },
 };
 
+static const struct snd_soc_dapm_widget shikra_cqs_dapm_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone Jack", NULL),
+	SND_SOC_DAPM_MIC("Mic Jack", NULL),
+};
+
+static const struct snd_soc_dapm_widget shikra_iqs_dapm_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+	SND_SOC_DAPM_MIC("Int Mic", NULL),
+	SND_SOC_DAPM_SPK("Speaker", NULL),
+};
+
+static const struct snd_kcontrol_new shikra_iqs_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+	SOC_DAPM_PIN_SWITCH("Headphone"),
+	SOC_DAPM_PIN_SWITCH("Int Mic"),
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+};
+
 static struct snd_soc_dapm_widget glymur_dapm_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
 	SND_SOC_DAPM_MIC("Mic Jack", NULL),
@@ -202,6 +231,28 @@ static struct snd_soc_dapm_widget sa8775p_dapm_widgets[] = {
 	SND_SOC_DAPM_SPK("DP7 Jack", NULL),
 };
 
+static const struct snd_kcontrol_new max98090_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Headset Mic12"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic34"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic56"),
+	SOC_DAPM_PIN_SWITCH("Headphone"),
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+	SOC_DAPM_PIN_SWITCH("Receiver"),
+	SOC_DAPM_PIN_SWITCH("Int Mic"),
+};
+
+static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone Jack", NULL),
+	SND_SOC_DAPM_MIC("Mic Jack", NULL),
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic12", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic34", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic56", NULL),
+	SND_SOC_DAPM_MIC("Int Mic", NULL),
+	SND_SOC_DAPM_SPK("Receiver", NULL),
+	SND_SOC_DAPM_SPK("Speaker", NULL),
+};
+
 static inline int qcs6490_get_mclk_freq(struct snd_pcm_hw_params *params)
 {
 	int rate = params_rate(params);
@@ -217,7 +268,6 @@ static inline int qcs6490_get_mclk_freq(struct snd_pcm_hw_params *params)
 
 	return I2S_MCLK_RATE(rate);
 }
-
 static inline int qcs6490_get_bclk_freq(struct snd_pcm_hw_params *params)
 {
 	return I2S_BIT_RATE(params_rate(params),
@@ -264,6 +314,7 @@ static int qcs6490_snd_sdw_startup(struct snd_pcm_substream *substream)
 	switch (cpu_dai->id) {
 	case RX_CODEC_DMA_RX_0:
 	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
 		if (tx_ch_cnt || rx_ch_cnt) {
 			for_each_rtd_codec_dais(rtd, j, codec_dai) {
 				ret = snd_soc_dai_set_channel_map(codec_dai,
@@ -304,6 +355,7 @@ static int qcs6490_snd_sdw_prepare(struct snd_pcm_substream *substream,
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:
 	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
 		break;
 	default:
 		return 0;
@@ -352,6 +404,7 @@ static int qcs6490_snd_sdw_hw_params(struct snd_pcm_substream *substream,
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:
 	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
 			sruntime = snd_soc_dai_get_stream(codec_dai, substream->stream);
 			if (sruntime != ERR_PTR(-ENOTSUPP))
@@ -379,6 +432,7 @@ static int qcs6490_snd_sdw_hw_free(struct snd_pcm_substream *substream,
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:
 	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
 		if (sruntime && *stream_prepared) {
 			sdw_disable_stream(sruntime);
 			sdw_deprepare_stream(sruntime);
@@ -462,6 +516,7 @@ static int qcs6490_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:
 	case TX_CODEC_DMA_TX_3:
+	case VA_CODEC_DMA_TX_1:
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
 			rval = snd_soc_component_set_jack(codec_dai->component,
 							  jack, NULL);
@@ -481,17 +536,33 @@ static int qcs6490_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 }
 
 
-static void audioreach_get_link_name(const char **link_name, int dai_id)
+static void audioreach_get_link_name(const char **link_name, int dai_id,
+				     bool qaif_interface, bool qaif_va_link)
 {
 	switch (dai_id) {
-        case WSA_CODEC_DMA_RX_0:
+	case WSA_CODEC_DMA_RX_0:
 		*link_name = "CODEC_DMA-LPAIF_WSA-RX-0";
-                break;
+		break;
 	case VA_CODEC_DMA_TX_0:
-		*link_name = "CODEC_DMA-LPAIF_VA-TX-0";
+		if (qaif_va_link)
+			*link_name = "CODEC_DMA-QAIF_VA-TX-0";
+		else if (qaif_interface)
+			*link_name = "CODEC_DMA-QAIF-TX-0";
+		else
+			*link_name = "CODEC_DMA-LPAIF_VA-TX-0";
+		break;
+	case VA_CODEC_DMA_TX_1:
+		if (qaif_interface)
+			*link_name = "CODEC_DMA-QAIF-TX-1";
+		else
+			*link_name = "CODEC_DMA-LPAIF_VA-TX-0";
 		break;
 	case RX_CODEC_DMA_RX_0:
 		*link_name = "CODEC_DMA-LPAIF_RXTX-RX-0";
+		break;
+	case RX_CODEC_DMA_RX_1:
+		if (qaif_interface)
+			*link_name = "CODEC_DMA-QAIF-RX-1";
 		break;
 	case TX_CODEC_DMA_TX_0:
 		*link_name = "CODEC_DMA-LPAIF_RXTX-TX-0";
@@ -499,17 +570,34 @@ static void audioreach_get_link_name(const char **link_name, int dai_id)
 	case TX_CODEC_DMA_TX_3:
 		*link_name = "CODEC_DMA-LPAIF_RXTX-TX-3";
 		break;
+	case DISPLAY_PORT_RX_0:
+		*link_name = "DISPLAY_PORT-RX";
+		break;
 	case PRIMARY_MI2S_RX:
-		if (strstr(*link_name, "HS") != NULL)
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-RX-0";
+		else if (strstr(*link_name, "HS"))
 			*link_name = "MI2S-LPAIF_SDR-RX-PRIMARY";
+		else if (strstr(*link_name, "WSA2"))
+			*link_name = "MI2S-LPAIF_WSA2-RX-PRIMARY";
 		else
 			*link_name = "MI2S-LPAIF-RX-PRIMARY";
 		break;
+	case AIF_MI2S_RX_0:
+		*link_name = "QAIF-QAIF_AUD-RX-0";
+		break;
 	case PRIMARY_MI2S_TX:
-		if (strstr(*link_name, "HS") != NULL)
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-TX-0";
+		else if (strstr(*link_name, "HS"))
 			*link_name = "MI2S-LPAIF_SDR-TX-PRIMARY";
+		else if (strstr(*link_name, "WSA2"))
+			*link_name = "MI2S-LPAIF_WSA2-TX-PRIMARY";
 		else
 			*link_name = "MI2S-LPAIF-TX-PRIMARY";
+		break;
+	case AIF_MI2S_TX_0:
+		*link_name = "QAIF-QAIF_AUD-TX-0";
 		break;
 	case SECONDARY_MI2S_RX:
 		if (strstr(*link_name, "HS") != NULL)
@@ -524,16 +612,42 @@ static void audioreach_get_link_name(const char **link_name, int dai_id)
 			*link_name = "MI2S-LPAIF-TX-SECONDARY";
 		break;
 	case TERTIARY_MI2S_RX:
-		if (strstr(*link_name, "HS") != NULL)
+	case AIF_TDM_RX_8:
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-RX-8";
+		else if (strstr(*link_name, "HS"))
 			*link_name = "MI2S-LPAIF_SDR-RX-TERTIARY";
 		else
 			*link_name = "MI2S-LPAIF-RX-TERTIARY";
 		break;
 	case TERTIARY_MI2S_TX:
-		if (strstr(*link_name, "HS") != NULL)
+	case AIF_TDM_TX_8:
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-TX-8";
+		else if (strstr(*link_name, "HS"))
 			*link_name = "MI2S-LPAIF_SDR-TX-TERTIARY";
 		else
 			*link_name = "MI2S-LPAIF-TX-TERTIARY";
+		break;
+	case SECONDARY_TDM_RX_0:
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-RX-2";
+		break;
+	case LPI_MI2S_RX_0:
+		*link_name = "MI2S-LPAIF_RXTX-RX-PRIMARY";
+		break;
+	case LPI_MI2S_TX_0:
+		*link_name = "MI2S-LPAIF_RXTX-TX-PRIMARY";
+		break;
+	case LPI_MI2S_RX_4:
+		*link_name = "MI2S-LPAIF_WSA2-RX-PRIMARY";
+		break;
+	case AIF_TDM_RX_2:
+		*link_name = "QAIF-QAIF_AUD-RX-2";
+		break;
+	case AIF_TDM_RX_1:
+		if (qaif_interface)
+			*link_name = "QAIF-QAIF_AUD-RX-1";
 		break;
 	default:
 		break;
@@ -550,6 +664,8 @@ static int qcs6490_snd_parse_of(struct snd_soc_card *card)
 	struct snd_soc_dai_link *link;
 	struct of_phandle_args args;
 	struct snd_soc_dai_link_component *dlc;
+	struct qcs6490_snd_data *data = snd_soc_card_get_drvdata(card);
+	const struct snd_soc_common *common = data ? data->snd_soc_common_priv : NULL;
 	int ret, num_links;
 
 	ret = snd_soc_of_parse_card_name(card, "model");
@@ -634,7 +750,7 @@ static int qcs6490_snd_parse_of(struct snd_soc_card *card)
 			goto err;
 		}
 
-		link->id = args.args[0];	
+		link->id = args.args[0];
 		link->platforms->of_node = link->cpus->of_node;
 
 		if (codec) {
@@ -663,7 +779,9 @@ static int qcs6490_snd_parse_of(struct snd_soc_card *card)
 			link->nonatomic = 1;
 		}
 
-		audioreach_get_link_name(&link->name, link->id);
+		audioreach_get_link_name(&link->name, link->id,
+					 common && common->qaif_interface,
+					 common && common->qaif_va_link);
 		link->stream_name = link->name;
 		link++;
 
@@ -695,6 +813,13 @@ static int qcs6490_snd_init(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_jack *dp_jack  = NULL;
 	int dp_pcm_id = 0;
 
+	int ret;
+
+	if (data->snd_soc_common_priv->snd_init) {
+		ret = data->snd_soc_common_priv->snd_init(rtd);
+		if (ret)
+			return ret;
+	}
 	switch (cpu_dai->id) {
 	case WSA_CODEC_DMA_RX_0:
 	case WSA_CODEC_DMA_RX_1:
@@ -744,16 +869,94 @@ static int qcs6490_snd_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static int nord_snd_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	switch (cpu_dai->id) {
+	case AIF_TDM_TX_8:
+		/*
+		 * adau1979 PLL clocked from LRCLK, no external MCLK. Selecting
+		 * the source also installs the PLL rate constraint, which the
+		 * codec applies from its startup() callback, so it has to be
+		 * in place before the first stream is opened. The frequency is
+		 * unused for an LRCLK-sourced PLL.
+		 */
+		ret = snd_soc_component_set_sysclk(codec_dai->component,
+						   ADAU1977_SYSCLK,
+						   ADAU1977_SYSCLK_SRC_LRCLK,
+						   48000, SND_SOC_CLOCK_IN);
+		if (ret && ret != -EOPNOTSUPP)
+			return ret;
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+static int qcs6490_tdm_hw_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct qcs6490_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	unsigned int slots = params_channels(params);
+	unsigned int slot_width = 32;
+	unsigned int bclk_freq;
+	int ret;
+	int i;
+
+	if (!slots || slots > 16)
+		return -EINVAL;
+
+	if (data->snd_soc_common_priv->codec_dai_fmt) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			ret = snd_soc_dai_set_fmt(codec_dai,
+						  data->snd_soc_common_priv->codec_dai_fmt);
+			if (ret && ret != -EOPNOTSUPP)
+				return ret;
+		}
+	}
+
+	bclk_freq = snd_soc_tdm_params_to_bclk(params, slot_width, slots, 1);
+	if (!bclk_freq)
+		return -EINVAL;
+
+	if (data->snd_soc_common_priv->mi2s_bclk_enable) {
+		ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_MI2S_BCLK,
+					     bclk_freq, SND_SOC_CLOCK_IN);
+		if (ret)
+			return ret;
+	}
+
+	if (data->snd_soc_common_priv->codec_sysclk_set) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk_freq,
+						     SND_SOC_CLOCK_IN);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
 static int qcs6490_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
-				struct snd_pcm_hw_params *params)
+					struct snd_pcm_hw_params *params)
 {
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_interval *rate = hw_param_interval(params,
-					SNDRV_PCM_HW_PARAM_RATE);
+						SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
-					SNDRV_PCM_HW_PARAM_CHANNELS);
+						SNDRV_PCM_HW_PARAM_CHANNELS);
 
 	rate->min = rate->max = 48000;
+
 	switch (cpu_dai->id) {
 	case TX_CODEC_DMA_TX_0:
 	case TX_CODEC_DMA_TX_1:
@@ -780,9 +983,18 @@ static int qcs6490_snd_hw_params(struct snd_pcm_substream *substream,
 	int bclk_freq = qcs6490_get_bclk_freq(params);
 	int ret = 0;
 
+	if (pdata->snd_soc_common_priv->snd_hw_params) {
+		ret = pdata->snd_soc_common_priv->snd_hw_params(substream,
+						       params);
+		if (ret)
+			return ret;
+	}
+
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
 	case QUINARY_MI2S_RX ... QUINARY_MI2S_TX:
+	case LPI_MI2S_RX_0 ... LPI_MI2S_TX_4:
+	case AIF_MI2S_RX_0 ... AIF_MI2S_TX_12:
 		ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
 		if (ret && ret != -ENOTSUPP)
 			return ret;
@@ -818,6 +1030,9 @@ static int qcs6490_snd_hw_params(struct snd_pcm_substream *substream,
 				return ret;
 		}
 		break;
+	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+	case AIF_TDM_RX_0 ... AIF_TDM_TX_12:
+		return qcs6490_tdm_hw_params(substream, params);
 	default:
 		break;
 	}
@@ -867,6 +1082,27 @@ static void qcs6490_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+static struct snd_soc_common shikra_cqs_priv_data = {
+	.driver_name = "shikra-cqs",
+	.dapm_widgets = shikra_cqs_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(shikra_cqs_dapm_widgets),
+	.qaif_interface = true,
+	.mi2s_bclk_enable = true,
+	.codec_sysclk_set = true,
+};
+
+static struct snd_soc_common shikra_iqs_priv_data = {
+	.driver_name = "shikra-iqs",
+	.dapm_widgets = shikra_iqs_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(shikra_iqs_dapm_widgets),
+	.controls = shikra_iqs_controls,
+	.num_controls = ARRAY_SIZE(shikra_iqs_controls),
+	.qaif_interface = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_CBP_CFP | SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S,
+	.mi2s_bclk_enable = true,
+	.codec_sysclk_set = true,
+};
+
 static int qcs6490_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -903,7 +1139,11 @@ static int qcs6490_platform_probe(struct platform_device *pdev)
 
 	card->driver_name = data->snd_soc_common_priv->driver_name;
 	qcs6490_add_be_ops(card);
-	return devm_snd_soc_register_card(dev, card);
+	ret = devm_snd_soc_register_card(dev, card);
+	if (ret)
+		return dev_err_probe(dev, ret, "sound card registration failed\n");
+
+	return 0;
 }
 
 static struct snd_soc_common glymur_priv_data = {
@@ -924,6 +1164,16 @@ static struct snd_soc_common kaanapali_priv_data = {
 	.num_dapm_routes = ARRAY_SIZE(qcs6490_dapm_routes),
 	.num_wsa_spkr = 2,
 	.wcd_jack = true,
+};
+
+static const struct snd_soc_common nord_priv_data = {
+	.driver_name = "nord",
+	.mi2s_bclk_enable = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
+			 SND_SOC_DAIFMT_NB_NF |
+			 SND_SOC_DAIFMT_DSP_A,
+	.qaif_interface = true,
+	.snd_init = nord_snd_init,
 };
 
 static struct snd_soc_common qcs9100_priv_data = {
@@ -960,8 +1210,12 @@ static struct snd_soc_common qcs6490_priv_data = {
 
 static struct snd_soc_common qcs8275_priv_data = {
 	.driver_name = "qcs8300",
-	.dapm_widgets = sa8775p_dapm_widgets,
-	.num_dapm_widgets = ARRAY_SIZE(sa8775p_dapm_widgets),
+	.dapm_widgets = max98090_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(max98090_dapm_widgets),
+	.controls = max98090_controls,
+	.num_controls = ARRAY_SIZE(max98090_controls),
+	.codec_sysclk_set = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_BC_FC,
 };
 
 static struct snd_soc_common sc8280xp_priv_data = {
@@ -1024,9 +1278,22 @@ static struct snd_soc_common x1e80100_priv_data = {
 	.wcd_jack = true,
 };
 
+static const struct snd_soc_common hawi_priv_data = {
+	.driver_name = "hawi",
+	.dapm_widgets = sa8775p_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sa8775p_dapm_widgets),
+	.codec_sysclk_set = true,
+	.mi2s_bclk_enable = true,
+	.wcd_jack = true,
+	.qaif_interface = true,
+	.qaif_va_link = true,
+};
+
 static const struct of_device_id snd_qcs6490_dt_match[] = {
 	{.compatible = "qcom,glymur-sndcard", .data = &glymur_priv_data},
+	{.compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data},
 	{.compatible = "qcom,kaanapali-sndcard", .data = &kaanapali_priv_data},
+	{.compatible = "qcom,nord-sndcard", .data = &nord_priv_data},
 	{.compatible = "qcom,qcm6490-idp-sndcard", .data = &qcm6490_priv_data},
 	{.compatible = "qcom,qcs615-sndcard", .data = &qcs615_priv_data},
 	{.compatible = "qcom,qcs6490-rb3gen2-sndcard", .data = &qcs6490_priv_data},
@@ -1039,6 +1306,8 @@ static const struct of_device_id snd_qcs6490_dt_match[] = {
 	{.compatible = "qcom,sm8650-sndcard", .data = &sm8650_priv_data},
 	{.compatible = "qcom,sm8750-sndcard", .data = &sm8750_priv_data},
 	{.compatible = "qcom,x1e80100-sndcard", .data = &x1e80100_priv_data},
+	{.compatible = "qcom,shikra-cqs-sndcard", .data = &shikra_cqs_priv_data},
+	{.compatible = "qcom,shikra-iqs-sndcard", .data = &shikra_iqs_priv_data},
 	{}
 };
 

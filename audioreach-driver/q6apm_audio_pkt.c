@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -17,11 +18,11 @@
 #include <linux/skbuff.h>
 #include <linux/cdev.h>
 #include <linux/idr.h>
-#include <linux/of.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/termios.h>
 #include <linux/soc/qcom/apr.h>
+#include <linux/string.h>
 #include <linux/wait.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -34,9 +35,12 @@
 #define APM_CMD_CLOSE_ALL			0x01001013
 #define APM_CMD_GET_SPF_STATE			0x01001021
 #define APM_CMD_RSP_GET_SPF_STATE		0x02001007
-#define APM_CMD_CLOSE_ALL			0x01001013
+#define APM_CMD_GLOBAL_SHARED_MEM_MAP_REGIONS	0x01001059
 #define APM_CMD_SHARED_MEM_MAP_REGIONS          0x0100100C
-#define APM_MEMORY_MAP_BIT_MASK_IS_OFFSET_MODE  0x00000004UL
+#define APM_CMD_SHARED_SATELLITE_MEM_MAP_REGIONS	0x01001026
+#define APM_CMD_REGISTER_MODULE_EVENTS		0x0100100E
+#define APM_MEMORY_MAP_BIT_MASK_PHYS_ADDRESS	0x000001C1UL
+#define APM_EVENT_MODULE_TO_CLIENT             0x03001000
 
 /* Define Logging Macros */
 static int audio_pkt_debug_mask;
@@ -59,6 +63,7 @@ do {										\
 #define MODULE_NAME "audio-pkt"
 #define MINOR_NUMBER_COUNT 1
 #define AUDPKT_DRIVER_NAME "aud_pasthru_adsp"
+#define AUDPKT_MODEM_DRIVER_NAME "aud_pasthru_modem"
 
 struct q6apm_audio_pkt {
         struct device *dev;
@@ -80,6 +85,7 @@ struct q6apm_audio_pkt {
 
 	struct mutex audpkt_port_lock;
 	struct idr audpkt_port_idr;
+	struct list_head audpkt_event_routes;
 };
 
 struct audio_pkt_apm_cmd_shared_mem_map_regions_t {
@@ -105,6 +111,29 @@ struct audio_gpr_pkt {
 	struct audio_pkt_apm_mem_map audpkt_mem_map;
 };
 
+struct audio_gpr_pkt_glb_shm {
+	struct gpr_hdr audpkt_hdr;
+	struct {
+		uint32_t shmem_id;
+		uint16_t mem_pool_id;
+		uint16_t num_regions;
+		uint32_t property_flag;
+	} mmap_header;
+	struct audio_pkt_apm_shared_map_region_payload_t mmap_payload;
+};
+
+struct audio_satellite_gpr_pkt {
+	struct gpr_hdr audpkt_hdr;
+	struct {
+		uint32_t master_mem_handle;
+		uint32_t satellite_proc_domain_id;
+		uint16_t mem_pool_id;
+		uint16_t num_regions;
+		uint32_t property_flag;
+	} mmap_header;
+	struct audio_pkt_apm_shared_map_region_payload_t mmap_payload;
+};
+
 typedef void (*audio_pkt_clnt_cb_fn)(void *buf, int len, void *priv);
 
 struct audio_pkt_clnt_ch {
@@ -115,6 +144,27 @@ struct audio_pkt_clnt_ch {
 struct gpr_port_map {
 	u32 src_port;
 	u32 dst_port;
+};
+
+struct apm_module_register_events {
+	u32 module_instance_id;
+	u32 event_id;
+	u32 is_register;
+	u32 error_code;
+	u32 event_config_payload_size;
+	u32 reserved;
+} __packed;
+
+struct apm_module_event {
+	u32 event_id;
+	u32 event_payload_size;
+} __packed;
+
+struct audpkt_event_route {
+	struct list_head node;
+	u32 module_instance_id;
+	u32 event_id;
+	u32 client_port;
 };
 
 #define dev_to_audpkt_dev(_dev) container_of(_dev, struct q6apm_audio_pkt, dev)
@@ -180,8 +230,10 @@ static int q6apm_audio_send_cmd(struct q6apm_audio_pkt *apm, struct gpr_pkt *pkt
 					NULL, &apm->readq, pkt, rsp_opcode);
 }
 
-static void *__q6apm_audio_alloc_pkt(int payload_size, uint32_t opcode, uint32_t token,
-				    uint32_t src_port, uint32_t dest_port, bool has_cmd_hdr)
+static void *__q6apm_audio_alloc_pkt(gpr_device_t *gdev, int payload_size,
+				    uint32_t opcode, uint32_t token,
+				    uint32_t src_port, uint32_t dest_port,
+				    bool has_cmd_hdr)
 {
 	struct gpr_pkt *pkt;
 	void *p;
@@ -201,7 +253,7 @@ static void *__q6apm_audio_alloc_pkt(int payload_size, uint32_t opcode, uint32_t
 	pkt->hdr.dest_port = dest_port;
 	pkt->hdr.src_port = src_port;
 
-	pkt->hdr.dest_domain = GPR_DOMAIN_ID_ADSP;
+	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
 	pkt->hdr.src_domain = GPR_DOMAIN_ID_APPS;
 	pkt->hdr.token = token;
 	pkt->hdr.opcode = opcode;
@@ -217,9 +269,12 @@ static void *__q6apm_audio_alloc_pkt(int payload_size, uint32_t opcode, uint32_t
 	return pkt;
 }
 
-static void *q6apm_audio_alloc_apm_cmd_pkt(int pkt_size, uint32_t opcode, uint32_t token)
+static void *q6apm_audio_alloc_apm_cmd_pkt(struct q6apm_audio_pkt *apm,
+						   int pkt_size, uint32_t opcode,
+						   uint32_t token)
 {
-	return __q6apm_audio_alloc_pkt(pkt_size, opcode, token, GPR_APM_MODULE_IID,
+	return __q6apm_audio_alloc_pkt(apm ? apm->adev : NULL, pkt_size,
+				       opcode, token, GPR_APM_MODULE_IID,
 				       APM_MODULE_INSTANCE_ID, true);
 }
 
@@ -227,7 +282,7 @@ static int q6apm_audio_get_apm_state(struct q6apm_audio_pkt *apm)
 {
 	struct gpr_pkt *pkt;
 
-	pkt = q6apm_audio_alloc_apm_cmd_pkt(0, APM_CMD_GET_SPF_STATE, 0);
+	pkt = q6apm_audio_alloc_apm_cmd_pkt(apm, 0, APM_CMD_GET_SPF_STATE, 0);
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -250,7 +305,7 @@ static void q6apm_audio_close_all(void)
 {
 	struct gpr_pkt *pkt;
 
-	pkt = q6apm_audio_alloc_apm_cmd_pkt(0, APM_CMD_CLOSE_ALL, 0);
+	pkt = q6apm_audio_alloc_apm_cmd_pkt(g_apm, 0, APM_CMD_CLOSE_ALL, 0);
 	if (IS_ERR(pkt))
 		return;
 
@@ -268,6 +323,111 @@ static int audio_pkt_open(struct inode *inode, struct file *file)
 	file->private_data = audpkt_dev;
 
 	return 0;
+}
+
+static struct audpkt_event_route *
+audpkt_find_event_route(struct q6apm_audio_pkt *audpkt_dev,
+			u32 module_instance_id, u32 event_id)
+{
+	struct audpkt_event_route *route;
+
+	list_for_each_entry(route, &audpkt_dev->audpkt_event_routes, node) {
+		if (route->module_instance_id == module_instance_id &&
+		    route->event_id == event_id)
+			return route;
+	}
+
+	return NULL;
+}
+
+static void audpkt_remove_event_route_locked(struct q6apm_audio_pkt *audpkt_dev,
+					     u32 module_instance_id,
+					     u32 event_id)
+{
+	struct audpkt_event_route *route;
+
+	route = audpkt_find_event_route(audpkt_dev, module_instance_id,
+					event_id);
+	if (!route)
+		return;
+
+	list_del(&route->node);
+	kfree(route);
+}
+
+static int audpkt_update_event_route(struct q6apm_audio_pkt *audpkt_dev,
+				     struct gpr_hdr *hdr, void *kbuf,
+				     size_t count)
+{
+	struct apm_module_register_events *event;
+	struct audpkt_event_route *route;
+	struct apm_cmd_header *cmd_hdr;
+	size_t hdr_size;
+	u8 *payload;
+	int ret = 0;
+
+	if (hdr->opcode != APM_CMD_REGISTER_MODULE_EVENTS)
+		return 0;
+
+	hdr_size = hdr->hdr_size * 4;
+	if (hdr_size < GPR_HDR_SIZE)
+		return -EINVAL;
+
+	if (count < hdr_size + APM_CMD_HDR_SIZE + sizeof(*event))
+		return -EINVAL;
+
+	cmd_hdr = (struct apm_cmd_header *)((u8 *)kbuf + hdr_size);
+	if (cmd_hdr->payload_size < sizeof(*event))
+		return -EINVAL;
+
+	payload = (u8 *)kbuf + hdr_size + APM_CMD_HDR_SIZE;
+	event = (struct apm_module_register_events *)payload;
+
+	mutex_lock(&audpkt_dev->audpkt_port_lock);
+
+	if (!event->is_register) {
+		audpkt_remove_event_route_locked(audpkt_dev,
+						 event->module_instance_id,
+						 event->event_id);
+		goto unlock;
+	}
+
+	route = audpkt_find_event_route(audpkt_dev,
+					event->module_instance_id,
+					event->event_id);
+	if (route) {
+		route->client_port = hdr->src_port;
+		goto unlock;
+	}
+
+	route = kzalloc(sizeof(*route), GFP_KERNEL);
+	if (!route) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+
+	route->module_instance_id = event->module_instance_id;
+	route->event_id = event->event_id;
+	route->client_port = hdr->src_port;
+
+	list_add_tail(&route->node, &audpkt_dev->audpkt_event_routes);
+
+unlock:
+	mutex_unlock(&audpkt_dev->audpkt_port_lock);
+	return ret;
+}
+
+static void audpkt_free_event_routes(struct q6apm_audio_pkt *audpkt_dev)
+{
+	struct audpkt_event_route *route, *tmp;
+
+	mutex_lock(&audpkt_dev->audpkt_port_lock);
+	list_for_each_entry_safe(route, tmp,
+				 &audpkt_dev->audpkt_event_routes, node) {
+		list_del(&route->node);
+		kfree(route);
+	}
+	mutex_unlock(&audpkt_dev->audpkt_port_lock);
 }
 
 /**
@@ -299,6 +459,7 @@ static int audio_pkt_release(struct inode *inode, struct file *file)
 	wake_up_interruptible(&audpkt_dev->readq);
 	spin_unlock_irqrestore(&audpkt_dev->queue_lock, flags);
 
+	audpkt_free_event_routes(audpkt_dev);
 	put_device(dev);
 	file->private_data = NULL;
 	q6apm_audio_close_all();
@@ -361,33 +522,84 @@ static ssize_t audio_pkt_read(struct file *file, char __user *buf,
 }
 
 /**
- * audpkt_update_physical_addr - Update physical address
- * audpkt_hdr:	Pointer to the file structure.
+ * audpkt_chk_and_update_physical_addr - translate fd to physical address
+ * in a GPR memory-map packet payload.
+ *
+ * All APM_CMD_*_MEM_MAP_REGIONS opcodes share the same
+ * audio_pkt_apm_shared_map_region_payload_t layout at the end of their
+ * packet body.  When the PHYS_ADDRESS flag is not set the shm_addr_lsw
+ * field carries a DMA-BUF fd that must be resolved to a physical address
+ * before forwarding to the DSP.
  */
-static int audpkt_chk_and_update_physical_addr(struct audio_gpr_pkt *gpr_pkt)
+static int audpkt_chk_and_update_physical_addr(
+			struct audio_pkt_apm_shared_map_region_payload_t *payload,
+			uint32_t property_flag)
 {
-	size_t pa_len = 0;
 	dma_addr_t paddr = 0;
-	int ret = 0;
+	size_t pa_len = 0;
+	int ret;
 
-	if (gpr_pkt->audpkt_mem_map.mmap_header.property_flag &
-				APM_MEMORY_MAP_BIT_MASK_IS_OFFSET_MODE) {
+	if (property_flag & APM_MEMORY_MAP_BIT_MASK_PHYS_ADDRESS)
+		return 0;
 
-		/* TODO: move physical address mapping to use DMA-BUF heaps */
-		ret = msm_audio_get_phy_addr(
-				(int) gpr_pkt->audpkt_mem_map.mmap_payload.shm_addr_lsw,
-				&paddr, &pa_len);
-		if (ret < 0) {
-			AUDIO_PKT_ERR("%s Get phy. address failed, ret %d\n",
-					__func__, ret);
-			return ret;
-		}
-
-		AUDIO_PKT_INFO("%s physical address %pK", __func__,
-				(void *) paddr);
-		gpr_pkt->audpkt_mem_map.mmap_payload.shm_addr_lsw = (uint32_t) paddr;
-		gpr_pkt->audpkt_mem_map.mmap_payload.shm_addr_msw = (uint64_t) paddr >> 32;
+	/* TODO: move physical address mapping to use DMA-BUF heaps */
+	ret = msm_audio_get_phy_addr((int)payload->shm_addr_lsw, &paddr, &pa_len);
+	if (ret < 0) {
+		AUDIO_PKT_ERR("%s Get phy. address failed, ret %d\n", __func__, ret);
+		return ret;
 	}
+
+	AUDIO_PKT_INFO("%s physical address %pK", __func__, (void *)paddr);
+	payload->shm_addr_lsw = (uint32_t)paddr;
+	payload->shm_addr_msw = (uint64_t)paddr >> 32;
+	return 0;
+}
+
+static int audpkt_update_mem_map_packet(struct gpr_hdr *audpkt_hdr, void *kbuf, size_t count)
+{
+	size_t pkt_size;
+	struct audio_pkt_apm_shared_map_region_payload_t *payload;
+	u32 property_flag;
+	int ret;
+
+	switch (audpkt_hdr->opcode) {
+	case APM_CMD_SHARED_MEM_MAP_REGIONS: {
+		struct audio_gpr_pkt *pkt = kbuf;
+
+		pkt_size = sizeof(*pkt);
+		payload = &pkt->audpkt_mem_map.mmap_payload;
+		property_flag = pkt->audpkt_mem_map.mmap_header.property_flag;
+		break;
+	}
+	case APM_CMD_GLOBAL_SHARED_MEM_MAP_REGIONS: {
+		struct audio_gpr_pkt_glb_shm *pkt = kbuf;
+
+		pkt_size = sizeof(*pkt);
+		payload = &pkt->mmap_payload;
+		property_flag = pkt->mmap_header.property_flag;
+		break;
+	}
+	case APM_CMD_SHARED_SATELLITE_MEM_MAP_REGIONS: {
+		struct audio_satellite_gpr_pkt *pkt = kbuf;
+
+		pkt_size = sizeof(*pkt);
+		payload = &pkt->mmap_payload;
+		property_flag = pkt->mmap_header.property_flag;
+		break;
+	}
+	default:
+		return 0;
+	}
+
+	if (count < pkt_size) {
+		AUDIO_PKT_ERR("Invalid count %zu\n", count);
+		return -EINVAL;
+	}
+
+	ret = audpkt_chk_and_update_physical_addr(payload, property_flag);
+	if (ret < 0)
+		AUDIO_PKT_ERR("Update Physical Address Failed -%d\n", ret);
+
 	return ret;
 }
 
@@ -421,14 +633,13 @@ static ssize_t audio_pkt_write(struct file *file, const char __user *buf,
 		return PTR_ERR(kbuf);
 
 	audpkt_hdr = (struct gpr_hdr *) kbuf;
-	if (audpkt_hdr->opcode == APM_CMD_SHARED_MEM_MAP_REGIONS) {
-		ret = audpkt_chk_and_update_physical_addr((struct audio_gpr_pkt *) audpkt_hdr);
-		if (ret < 0) {
-			AUDIO_PKT_ERR("Update Physical Address Failed -%d\n", ret);
-			kfree(kbuf);
-			return ret;
-		}
-	}
+	ret = audpkt_update_mem_map_packet(audpkt_hdr, kbuf, count);
+	if (ret < 0)
+		goto free_kbuf;
+
+	ret = audpkt_update_event_route(audpkt_dev, audpkt_hdr, kbuf, count);
+	if (ret < 0)
+		goto free_kbuf;
 
 	audpkt_port_map = kmalloc(sizeof(*audpkt_port_map), GFP_KERNEL);
 	if (!audpkt_port_map) {
@@ -517,25 +728,51 @@ static const struct file_operations audio_pkt_fops = {
 	.poll = audio_pkt_poll,
 };
 
+static const char *q6apm_audio_pkt_driver_name(struct device *dev)
+{
+	struct device_node *node = of_node_get(dev->of_node);
+	const char *channel;
+
+	while (node) {
+		struct device_node *parent;
+
+		if (!of_property_read_string(node, "qcom,glink-channels", &channel)) {
+			of_node_put(node);
+			if (!strcmp(channel, "modem_apps"))
+				return AUDPKT_MODEM_DRIVER_NAME;
+
+			return AUDPKT_DRIVER_NAME;
+		}
+
+		parent = of_get_parent(node);
+		of_node_put(node);
+		node = parent;
+	}
+
+	return AUDPKT_DRIVER_NAME;
+}
+
 static int q6apm_audio_pkt_probe(gpr_device_t *adev)
 {
 	struct device *dev = &adev->dev;
 	struct q6apm_audio_pkt *apm;
+	const char *driver_name;
 	int ret;
 
 	apm = devm_kzalloc(dev, sizeof(*apm), GFP_KERNEL);
 	if (!apm)
 		return -ENOMEM;
 
+	driver_name = q6apm_audio_pkt_driver_name(dev);
 
 	ret = alloc_chrdev_region(&apm->audio_pkt_major, 0,
-				  MINOR_NUMBER_COUNT, AUDPKT_DRIVER_NAME);
+				  MINOR_NUMBER_COUNT, driver_name);
 	if (ret < 0) {
 		pr_err("alloc_chrdev_region failed ret:%d\n", ret);
 		goto err_chrdev;
 	}
 
-	apm->audio_pkt_class = class_create(AUDPKT_DRIVER_NAME);
+	apm->audio_pkt_class = class_create(driver_name);
 	if (IS_ERR(apm->audio_pkt_class)) {
 		ret = PTR_ERR(apm->audio_pkt_class);
 		pr_err("class_create failed ret:%ld\n",
@@ -545,7 +782,7 @@ static int q6apm_audio_pkt_probe(gpr_device_t *adev)
 
 	apm->dev = device_create(apm->audio_pkt_class, NULL,
 					apm->audio_pkt_major, NULL,
-					AUDPKT_DRIVER_NAME);
+					driver_name);
 	if (IS_ERR(apm->dev)) {
 		ret = PTR_ERR(apm->dev);
 		pr_err("device_create failed ret:%ld\n",
@@ -553,7 +790,7 @@ static int q6apm_audio_pkt_probe(gpr_device_t *adev)
 		goto err_device;
 	}
 
-	dev_set_name(apm->dev, AUDPKT_DRIVER_NAME);
+	dev_set_name(apm->dev, driver_name);
 
 	dev_set_drvdata(dev, apm);
 
@@ -567,6 +804,7 @@ static int q6apm_audio_pkt_probe(gpr_device_t *adev)
 
 	mutex_init(&apm->audpkt_port_lock);
 	idr_init(&apm->audpkt_port_idr);
+	INIT_LIST_HEAD(&apm->audpkt_event_routes);
 
 	g_apm = apm;
 
@@ -580,7 +818,6 @@ static int q6apm_audio_pkt_probe(gpr_device_t *adev)
 		goto free_dev;
 	}
 
-	q6apm_audio_is_adsp_ready();
 	AUDIO_PKT_INFO("Audio Packet Port Driver Initialized\n");
 	return of_platform_populate(dev->of_node, NULL, NULL, dev);
 
@@ -614,6 +851,7 @@ static int q6apm_audio_pkt_callback_core(const struct gpr_resp_pkt *data, void *
 	unsigned long flags;
 	struct sk_buff *skb;
 	struct gpr_port_map *audpkt_port_map;
+	const struct apm_module_event *event;
 
 	u32 new_dest_port = 0, new_src_port = 0;
 	bool remap_ports = false;
@@ -623,8 +861,8 @@ static int q6apm_audio_pkt_callback_core(const struct gpr_resp_pkt *data, void *
 		return -ENODEV;
 	}
 
-        hdr_size = hdr->hdr_size * 4;
-        pkt_size = hdr->pkt_size;
+	hdr_size = hdr->hdr_size * 4;
+	pkt_size = hdr->pkt_size;
 
 	mutex_lock(&apm->audpkt_port_lock);
 	audpkt_port_map = idr_find(&apm->audpkt_port_idr, hdr->token);
@@ -637,6 +875,25 @@ static int q6apm_audio_pkt_callback_core(const struct gpr_resp_pkt *data, void *
 		kfree(audpkt_port_map);
 	} else {
 		dev_dbg(dev, "Token=%u not found\n", hdr->token);
+
+		if (hdr->opcode == APM_EVENT_MODULE_TO_CLIENT &&
+		    hdr->dest_port == GPR_APM_MODULE_IID &&
+		    pkt_size >= hdr_size + sizeof(*event)) {
+			struct audpkt_event_route *route;
+
+			event = data->payload;
+			route = audpkt_find_event_route(apm, hdr->src_port,
+							event->event_id);
+			if (route) {
+				new_dest_port = route->client_port;
+				new_src_port = hdr->src_port;
+				remap_ports = true;
+			} else {
+				dev_dbg(dev,
+					"No route for src_port=0x%x event_id=0x%x\n",
+					hdr->src_port, event->event_id);
+			}
+		}
 	}
 	mutex_unlock(&apm->audpkt_port_lock);
 
@@ -654,14 +911,14 @@ static int q6apm_audio_pkt_callback_core(const struct gpr_resp_pkt *data, void *
 		out_hdr->src_port  = new_src_port;
 	}
 
-        spin_lock_irqsave(&apm->queue_lock, flags);
-        skb_queue_tail(&apm->queue, skb);
-        spin_unlock_irqrestore(&apm->queue_lock, flags);
+	spin_lock_irqsave(&apm->queue_lock, flags);
+	skb_queue_tail(&apm->queue, skb);
+	spin_unlock_irqrestore(&apm->queue_lock, flags);
 
 
 	/* wake up any blocking processes, waiting for new data */
 	wake_up_interruptible(&apm->readq);
-	if(hdr->opcode == APM_CMD_RSP_GET_SPF_STATE) {
+	if (hdr->opcode == APM_CMD_RSP_GET_SPF_STATE) {
 		result = data->payload;
 		apm->result.opcode = hdr->opcode;
 		apm->result.status = 0;

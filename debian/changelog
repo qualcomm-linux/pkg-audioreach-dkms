@@ -1,8 +1,8 @@
-audioreach-dkms (1.1.0-0qli2~bpo13+2~) UNRELEASED; urgency=medium
+audioreach-dkms (1.1.3-0qli1~bpo13+1~) UNRELEASED; urgency=medium
 
-  * Unreleased changes
+  * Rebuild for trixie.
 
- -- Debusine Action Bot <noreply@bot.invalid>  Wed, 23 Sep 2026 07:32:46 +0000
+ -- Lukas Märdian <lukas.maerdian@oss.qualcomm.com>  Mon, 30 Nov 2026 09:29:40 +0100
 
 audioreach-dkms (1.1.3-0qli1) forky; urgency=medium
 

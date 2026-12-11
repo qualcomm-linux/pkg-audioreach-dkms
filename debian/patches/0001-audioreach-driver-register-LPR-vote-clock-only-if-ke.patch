@@ -1,0 +1,82 @@
+From: Sairamreddy Bojja <sbojja@qti.qualcomm.com>
+Date: Fri, 11 Dec 2026 11:45:53 +0530
+Subject: audioreach-driver: register LPR vote clock only if kernel defines it
+
+q6dsp_clock_dev_probe() in the kernel stores each clock in
+cc->clks[Q6DSP_MAX_CLK_ID] without a bounds check. On kernels where
+Q6DSP_MAX_CLK_ID is 104 (every upstream release up to v7.2), the
+LPASS_HW_LPR_VOTE entry (clk_id 104) overwrites cc->desc. The next
+clk_prepare() then calls cc->desc->lpass_vote_clk() through a garbage
+pointer, which oopses in lpi_pinctrl_probe() and hangs boot. This was
+seen on Arduino VENTUNO Q, kernel 7.2.11-arduino1+.
+
+Upstream v7.3 added the LPASS_HW_LPR_VOTE binding to
+qcom,q6dsp-lpass-ports.h and raised Q6DSP_MAX_CLK_ID to 105. Use that
+binding as the gate. a60d3c1 put a local LPASS_HW_LPR_VOTE define in
+q6apm_audio.h, which made the entry present on every kernel. Remove
+that define, include the kernel's dt-bindings in
+q6prm_audioreach_clock.c and register the clock only if the kernel
+defines LPASS_HW_LPR_VOTE.
+
+Every other id still comes from q6apm_audio.h, so nothing else changes
+and the driver builds on the same kernels as before. A kernel without
+the binding just does not get the LPR vote clock.
+
+Origin: https://github.com/AudioReach/audioreach-kernel/pull/109
+Signed-off-by: Sairamreddy Bojja <sbojja@qti.qualcomm.com>
+---
+ audioreach-driver/q6apm_audio.h            |  1 -
+ audioreach-driver/q6prm_audioreach_clock.c | 19 +++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/audioreach-driver/q6apm_audio.h b/audioreach-driver/q6apm_audio.h
+index 604d865..0866c91 100644
+--- a/audioreach-driver/q6apm_audio.h
++++ b/audioreach-driver/q6apm_audio.h
+@@ -325,7 +325,6 @@
+ #define LPASS_HW_AVTIMER_VOTE		101
+ #define LPASS_HW_MACRO_VOTE		102
+ #define LPASS_HW_DCODEC_VOTE		103
+-#define LPASS_HW_LPR_VOTE		104
+ 
+ #define LPASS_CLK_ATTRIBUTE_INVALID		0x0
+ #define LPASS_CLK_ATTRIBUTE_COUPLE_NO		0x1
+diff --git a/audioreach-driver/q6prm_audioreach_clock.c b/audioreach-driver/q6prm_audioreach_clock.c
+index 5684794..4d22a82 100644
+--- a/audioreach-driver/q6prm_audioreach_clock.c
++++ b/audioreach-driver/q6prm_audioreach_clock.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
+ #include "q6apm_audio.h"
+ #include "q6prm_audioreach.h"
+ 
+@@ -97,8 +98,26 @@ static const struct q6dsp_clk_init q6prm_clks[] = {
+ 		       "LPASS_HW_MACRO"),
+ 	Q6DSP_VOTE_CLK(LPASS_HW_DCODEC_VOTE, Q6PRM_HW_CORE_ID_DCODEC,
+ 		       "LPASS_HW_DCODEC"),
++#ifdef LPASS_HW_LPR_VOTE
++	/*
++	 * clk_id 104. Register it only if the kernel's dt-bindings define
++	 * LPASS_HW_LPR_VOTE.
++	 *
++	 * q6dsp_clock_dev_probe() stores each clock in cc->clks[clk_id] with no
++	 * bounds check, and struct q6dsp_cc has clks[Q6DSP_MAX_CLK_ID] directly
++	 * in front of cc->desc. On a kernel with Q6DSP_MAX_CLK_ID == 104 this
++	 * entry overwrites cc->desc, the next clk_prepare() calls through a
++	 * garbage pointer and boot hangs in lpi_pinctrl_probe().
++	 *
++	 * A kernel that adds the binding also raises Q6DSP_MAX_CLK_ID to 105
++	 * (upstream v7.3), so the entry is safe whenever the macro exists. A
++	 * kernel without the binding simply does not get the LPR vote clock.
++	 * Do not define LPASS_HW_LPR_VOTE in q6apm_audio.h, that would defeat
++	 * this check.
++	 */
+ 	Q6DSP_VOTE_CLK(LPASS_HW_LPR_VOTE, Q6PRM_HW_LPR_VOTE,
+ 		       "LPASS_HW_LPR_VOTE"),
++#endif
+ };
+ 
+ static const struct q6dsp_clk_desc q6dsp_clk_q6prm __maybe_unused = {

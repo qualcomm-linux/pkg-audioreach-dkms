@@ -13,7 +13,7 @@ Vcs-Browser: https://github.com/qualcomm-linux/pkg-audioreach-dkms
 Vcs-Git: https://github.com/qualcomm-linux/pkg-audioreach-dkms.git
 
 Package: audioreach-dkms
-Architecture: all
+Architecture: arm64
 Depends:
  ${misc:Depends},
 Recommends:

@@ -1,0 +1,322 @@
+From 69de96c3a4e128f947192a02f034c68a53da319b Mon Sep 17 00:00:00 2001
+From: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+Date: Thu, 22 Oct 2026 12:04:48 +0530
+Subject: [PATCH] audioreach-driver: fix WSA PA bring-up ordering for speaker
+ protection
+
+This machine driver has to fan out mute_stream() to the WSA codec
+DAIs itself. The WSA Rx backend is hostless, so
+snd_soc_pcm_dai_trigger() never reaches the codec DAI, and
+wsa883x/wsa884x set .mute_unmute_on_trigger, which makes the core
+skip mute_stream() in prepare/hw_free and defer it to trigger.
+Without that fan-out nothing ever clears GLOBAL_PA_EN and the
+speakers stay silent.
+
+The fan-out used to hang off the per-speaker SND_SOC_DAPM_SPK event
+callbacks. Those sit at the same dapm_up_seq[] priority as the
+codec's own SPK widget, which is what programs the V/I sense gains
+and arms the PDM watchdog, so dapm_seq_compare() fell through to
+comparing raw snd_soc_dapm_context pointers to order the two.
+Whenever the VI capture widget's sweep won that toss, the PA was
+enabled before the gain registers and the watchdog were set up,
+leaving the amplifier conducting at its reset-default gain with no
+watchdog - which tripped over-current protection. The failure was
+intermittent because it depended on pointer ordering and on which
+substream started first.
+
+Move the fan-out to card-level SND_SOC_DAPM_PRE/POST widgets
+instead. POST runs at priority 15 on power up, after every SPK
+widget at 13, and PRE runs at priority 1 on power down, before them.
+Configure-then-enable on the way up and disable-then-tear-down on
+the way down now hold by construction rather than by chance.
+
+Because the Rx playback and VI capture substreams each run their own
+DAPM sweep, the PRE/POST widgets fire once per sweep and the fan-out
+would run twice per stream start. Track the PA state in
+wsa_pa_unmuted and gate on a prepared WSA Rx backend so only the
+first transition reaches the codecs.
+
+While here, fix qcs6490_wsa_mute_all() to walk every codec DAI on
+the link. It returned from inside for_each_rtd_codec_dais(), so on
+multi-amplifier boards only one of the four WSA devices was ever
+unmuted. The name-prefix matching that the old per-widget callbacks
+needed goes away with them.
+
+The remaining changes plumb the speaker protection V/I feedback
+capture path, which this sequencing work depends on:
+
+ - Handle WSA_CODEC_DMA_TX_0 in the SoundWire prepare, hw_params and
+   hw_free paths, and map it to CODEC_DMA-LPAIF_WSA-TX-0, so the VI
+   capture backend brings its SoundWire stream up like the other
+   codec DMA links.
+
+ - Clamp WSA_CODEC_DMA_TX_0 to 8 kHz in the backend hw_params fixup.
+   The VI tap runs at 8 kHz, not the 48 kHz every other backend
+   uses; the WSA macro latches this rate and programs it into the
+   speaker protection TX path, so forcing 48 kHz clocks the macro
+   faster than the VI module consumes it and the feedback data is
+   unusable.
+
+ - Advertise 8 kHz and S32_LE on the WSA SoundWire capture DAIs,
+   which register as 48 kHz S16_LE only.
+
+ - Supply an explicit 1:N channel map for links with more than
+   MAX_DEFAULT_CH_MAP_SIZE codecs.
+   snd_soc_compensate_channel_connection_map() rejects such links
+   outright because its default maps only cover eight entries.
+
+Origin: https://github.com/AudioReach/audioreach-kernel/pull/89
+Signed-off-by: Ravi Hothi <ravi.hothi@oss.qualcomm.com>
+---
+ audioreach-driver/audioreach_common.c | 121 ++++++++++++++++----------
+ 1 file changed, 74 insertions(+), 47 deletions(-)
+
+diff --git a/audioreach-driver/audioreach_common.c b/audioreach-driver/audioreach_common.c
+index 896b33d..e8b35b8 100644
+--- a/audioreach-driver/audioreach_common.c
++++ b/audioreach-driver/audioreach_common.c
+@@ -59,6 +59,7 @@ struct qcs6490_snd_data {
+ 	struct snd_soc_jack dp_jack[8];
+ 	struct snd_soc_common *snd_soc_common_priv;
+ 	bool jack_setup;
++	bool wsa_pa_unmuted;
+ };
+ 
+ struct qcom_snd_common_data {
+@@ -77,26 +78,7 @@ static struct snd_soc_jack_pin qcs6490_headset_jack_pins[] = {
+ 	},
+ };
+ 
+-static char *qcs6490_wsa_spk_to_prefix(const char *spk_name)
+-{
+-	if (!strcmp(spk_name, "WooferLeft Speaker"))
+-		return "WooferLeft";
+-	if (!strcmp(spk_name, "TweeterLeft Speaker"))
+-		return "TweeterLeft";
+-	if (!strcmp(spk_name, "WooferRight Speaker"))
+-		return "WooferRight";
+-	if (!strcmp(spk_name, "TweeterRight Speaker"))
+-		return "TweeterRight";
+-	if (!strcmp(spk_name, "SpkrLeft Speaker"))
+-		return "SpkrLeft";
+-	if (!strcmp(spk_name, "SpkrRight Speaker"))
+-		return "SpkrRight";
+-
+-	return NULL;
+-}
+-
+-static void qcs6490_wsa_mute_stream(struct snd_soc_card *card,
+-				    const char *prefix, int mute)
++static void qcs6490_wsa_mute_all(struct snd_soc_card *card, int mute)
+ {
+ 	struct snd_soc_pcm_runtime *rtd;
+ 	struct snd_soc_dai *cpu_dai, *codec_dai;
+@@ -109,48 +91,51 @@ static void qcs6490_wsa_mute_stream(struct snd_soc_card *card,
+ 			continue;
+ 
+ 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+-			const char *name_prefix;
+-
+ 			if (!codec_dai->component || !codec_dai->driver ||
+ 			    !codec_dai->driver->ops ||
+ 			    !codec_dai->driver->ops->mute_stream)
+ 				continue;
+ 
+-			name_prefix = codec_dai->component->name_prefix;
+-			if (!name_prefix || strcmp(name_prefix, prefix))
+-				continue;
+-
+ 			ret = codec_dai->driver->ops->mute_stream(codec_dai, mute,
+ 						SNDRV_PCM_STREAM_PLAYBACK);
+ 			if (ret && ret != -ENOTSUPP)
+ 				dev_warn(card->dev,
+-					 "mute_stream failed for %s on %s: %d\n",
+-					 prefix, codec_dai->name, ret);
+-			return;
++					 "mute_stream failed on %s: %d\n",
++					 codec_dai->name, ret);
+ 		}
+ 	}
+ }
+ 
+-static int qcs6490_wsa_spk_event(struct snd_soc_dapm_widget *w,
+-				 struct snd_kcontrol *kcontrol,
+-				 int event)
++static int qcs6490_wsa_pa_event(struct snd_soc_dapm_widget *w,
++				struct snd_kcontrol *kcontrol,
++				int event)
+ {
+-	char *prefix = qcs6490_wsa_spk_to_prefix(w->name);
+-
+-	if (!prefix)
+-		return 0;
++	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
++	struct qcs6490_snd_data *data = snd_soc_card_get_drvdata(card);
++	bool rx_prep;
++	int mute;
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		qcs6490_wsa_mute_stream(snd_soc_dapm_to_card(w->dapm), prefix, 0);
++		mute = 0;
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		qcs6490_wsa_mute_stream(snd_soc_dapm_to_card(w->dapm), prefix, 1);
++		mute = 1;
+ 		break;
+ 	default:
+-		break;
++		return 0;
+ 	}
+ 
++	rx_prep = data->stream_prepared[WSA_CODEC_DMA_RX_0] ||
++		  data->stream_prepared[WSA_CODEC_DMA_RX_1];
++
++	if (!rx_prep || data->wsa_pa_unmuted == !mute)
++		return 0;
++
++	data->wsa_pa_unmuted = !mute;
++
++	qcs6490_wsa_mute_all(card, mute);
++
+ 	return 0;
+ }
+ 
+@@ -165,8 +150,10 @@ static struct snd_soc_dapm_widget qcs6490_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("DP5 Jack", NULL),
+ 	SND_SOC_DAPM_SPK("DP6 Jack", NULL),
+ 	SND_SOC_DAPM_SPK("DP7 Jack", NULL),
+-	SND_SOC_DAPM_SPK("SpkrLeft Speaker", qcs6490_wsa_spk_event),
+-	SND_SOC_DAPM_SPK("SpkrRight Speaker", qcs6490_wsa_spk_event),
++	SND_SOC_DAPM_SPK("SpkrLeft Speaker", NULL),
++	SND_SOC_DAPM_SPK("SpkrRight Speaker", NULL),
++	SND_SOC_DAPM_PRE("WSA PA Pre", qcs6490_wsa_pa_event),
++	SND_SOC_DAPM_POST("WSA PA Post", qcs6490_wsa_pa_event),
+ 
+ };
+ 
+@@ -205,10 +192,12 @@ static struct snd_soc_dapm_widget glymur_dapm_widgets[] = {
+ 	SND_SOC_DAPM_SPK("DP5 Jack", NULL),
+ 	SND_SOC_DAPM_SPK("DP6 Jack", NULL),
+ 	SND_SOC_DAPM_SPK("DP7 Jack", NULL),
+-	SND_SOC_DAPM_SPK("WooferLeft Speaker", qcs6490_wsa_spk_event),
+-	SND_SOC_DAPM_SPK("TweeterLeft Speaker", qcs6490_wsa_spk_event),
+-	SND_SOC_DAPM_SPK("WooferRight Speaker", qcs6490_wsa_spk_event),
+-	SND_SOC_DAPM_SPK("TweeterRight Speaker", qcs6490_wsa_spk_event),
++	SND_SOC_DAPM_SPK("WooferLeft Speaker", NULL),
++	SND_SOC_DAPM_SPK("TweeterLeft Speaker", NULL),
++	SND_SOC_DAPM_SPK("WooferRight Speaker", NULL),
++	SND_SOC_DAPM_SPK("TweeterRight Speaker", NULL),
++	SND_SOC_DAPM_PRE("WSA PA Pre", qcs6490_wsa_pa_event),
++	SND_SOC_DAPM_POST("WSA PA Post", qcs6490_wsa_pa_event),
+ };
+ 
+ static const struct snd_soc_dapm_route glymur_dapm_routes[] = {
+@@ -373,7 +362,6 @@ static int qcs6490_snd_sdw_prepare(struct snd_pcm_substream *substream,
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+-	struct snd_soc_dai *codec_dai;
+ 	int ret;
+ 
+ 	if (!sruntime)
+@@ -382,6 +370,7 @@ static int qcs6490_snd_sdw_prepare(struct snd_pcm_substream *substream,
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
++	case WSA_CODEC_DMA_TX_0:
+ 	case RX_CODEC_DMA_RX_0:
+ 	case RX_CODEC_DMA_RX_1:
+ 	case TX_CODEC_DMA_TX_0:
+@@ -431,6 +420,7 @@ static int qcs6490_snd_sdw_hw_params(struct snd_pcm_substream *substream,
+ 
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
++	case WSA_CODEC_DMA_TX_0:
+ 	case RX_CODEC_DMA_RX_0:
+ 	case RX_CODEC_DMA_RX_1:
+ 	case TX_CODEC_DMA_TX_0:
+@@ -459,6 +449,7 @@ static int qcs6490_snd_sdw_hw_free(struct snd_pcm_substream *substream,
+ 	switch (cpu_dai->id) {
+ 	case WSA_CODEC_DMA_RX_0:
+ 	case WSA_CODEC_DMA_RX_1:
++	case WSA_CODEC_DMA_TX_0:
+ 	case RX_CODEC_DMA_RX_0:
+ 	case RX_CODEC_DMA_RX_1:
+ 	case TX_CODEC_DMA_TX_0:
+@@ -582,6 +573,9 @@ static void audioreach_get_link_name(const char **link_name, int dai_id,
+ 	case WSA_CODEC_DMA_RX_0:
+ 		*link_name = "CODEC_DMA-LPAIF_WSA-RX-0";
+ 		break;
++	case WSA_CODEC_DMA_TX_0:
++		*link_name = "CODEC_DMA-LPAIF_WSA-TX-0";
++		break;
+ 	case VA_CODEC_DMA_TX_0:
+ 		if (qaif_va_link)
+ 			*link_name = "CODEC_DMA-QAIF_VA-TX-0";
+@@ -810,6 +804,23 @@ static int qcs6490_snd_parse_of(struct snd_soc_card *card)
+ 				goto err;
+ 			}
+ 
++			if (link->num_codecs > 8) {
++				struct snd_soc_dai_link_ch_map *ch_maps;
++				int i;
++
++				ch_maps = devm_kcalloc(dev, link->num_codecs,
++						       sizeof(*ch_maps), GFP_KERNEL);
++				if (!ch_maps) {
++					ret = -ENOMEM;
++					goto err;
++				}
++
++				for (i = 0; i < link->num_codecs; i++)
++					ch_maps[i].codec = i;
++
++				link->ch_maps = ch_maps;
++			}
++
+ 			if (platform) {
+ 				/* DPCM backend */
+ 				link->no_pcm = 1;
+@@ -896,6 +907,20 @@ static int qcs6490_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 		}
+ 
+ 		break;
++	case WSA_CODEC_DMA_TX_0: {
++		struct snd_soc_dai *codec_dai;
++		int i;
++
++		for_each_rtd_codec_dais(rtd, i, codec_dai) {
++			if (strcmp(codec_dai->component->driver->name, "soundwire"))
++				continue;
++
++			codec_dai->driver->capture.rates |= SNDRV_PCM_RATE_8000;
++			codec_dai->driver->capture.formats |= SNDRV_PCM_FMTBIT_S32_LE;
++		}
++
++		break;
++	}
+ 	case DISPLAY_PORT_RX_0:
+ 		/* DISPLAY_PORT dai ids are not contiguous */
+ 		dp_pcm_id = 0;
+@@ -1289,6 +1314,9 @@ static int qcs6490_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	rate->min = rate->max = 48000;
+ 
+ 	switch (cpu_dai->id) {
++	case WSA_CODEC_DMA_TX_0:
++		rate->min = rate->max = 8000;
++		break;
+ 	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+ 	case AIF_TDM_RX_0 ... AIF_TDM_TX_12: {
+ 		struct nord_tdm_slot_cfg cpu_cfg, codec_cfg;
+@@ -1327,7 +1355,6 @@ static int qcs6490_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 		break;
+ 	}
+ 
+-
+ 	return 0;
+ }
+ 
+-- 
+2.34.1
+

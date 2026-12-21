@@ -1,8 +1,13 @@
 audioreach-dkms (1.1.4-0qli2~) UNRELEASED; urgency=medium
 
-  * Unreleased changes
+  [ Ravi Hothi ]
+  * debian: fix WSA PA sequencing and add VI feedback support.
+    - d/p/0002-audioreach-driver-fix-WSA-PA-bring-up-ordering-for-s.patch
 
- -- Debusine Action Bot <noreply@bot.invalid>  Wed, 16 Dec 2026 09:30:45 +0000
+  [ Lukas Märdian ]
+  * d/t/autopkgtest-pkg-dkms.conf: Enable stable kernel testing on all suites.
+
+ -- Lukas Märdian <lukas.maerdian@oss.qualcomm.com>  Mon, 21 Dec 2026 12:06:50 +0100
 
 audioreach-dkms (1.1.4-0qli1) forky; urgency=medium
 
